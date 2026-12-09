@@ -1,0 +1,13 @@
+---
+source: tests/render_snapshots.rs
+expression: rendered
+---
+note[R1]: CJK wide characters and tab width alignment
+  ╭─[src/i18n.rs:2]
+ 1│ fn greet() {
+ 2│     let msg = "你好世界"; // unwrap() 检查
+  │                ^^^^^^^^ 宽字符应精确对齐
+  │                              -------- 中文之后的 ASCII 也应精确对齐
+ 3│     println!("{msg}");
+ 4│ }
+  ╰─

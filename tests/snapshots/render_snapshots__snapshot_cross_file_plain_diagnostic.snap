@@ -1,0 +1,24 @@
+---
+source: tests/render_snapshots.rs
+expression: rendered
+---
+Review: parser boundary checks
+1 potential panic traced to caller.
+
+warning[R1]: 空输入会导致 panic
+  ╭─[src/parser.rs:3]
+ 1│ pub fn parse_entry(tokens: &[&str]) -> Option<String> {
+ 2│     let mode = "strict";
+ 3│     let head = tokens.first().unwrap();
+  │                ^^^^^^^^^^^^^^^^^^^^^^^ 这里会 panic
+ 4│     Some(format!("{mode}:{head}"))
+ 5│ }
+  ├─[src/api.rs:3]
+ 1│ pub fn handle(tokens: &[&str]) -> Option<String> {
+ 2│     // empty slice check removed in refactor
+ 3│     parser::parse_entry(tokens)
+  │     --------------------------- 上游允许空切片传入
+ 4│ }
+  ╰─
+   = note: 上游已经移除了空切片校验，这里直接 unwrap 会在运行时崩溃。
+   = help: 改为 `let Some(head) = tokens.first() else { return None; };`

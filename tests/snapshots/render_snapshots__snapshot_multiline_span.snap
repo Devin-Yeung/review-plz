@@ -1,0 +1,15 @@
+---
+source: tests/render_snapshots.rs
+expression: rendered
+---
+error[R2]: MutexGuard held across await point
+  ╭─[src/worker.rs:2-5]
+ 1│   async fn run(state: &Mutex<State>) {
+ 2│ ╭     let guard = state.lock().unwrap();
+ 3│ │     let id = guard.next_id();
+ 4│ │     fetch(id).await;
+ 5│ ╰     drop(guard);
+  │ ╰── guard stays locked across `fetch(id).await`
+ 6│   }
+  ╰─
+   = help: Drop `guard` before awaiting `fetch(id)`.

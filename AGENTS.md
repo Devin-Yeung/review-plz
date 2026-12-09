@@ -13,4 +13,5 @@ Make the CLI **predictable** and agent-first (reference: `gh`, `jj`, `rex`):
 
 ## Workflow
 
+- **Coding standards**: Read [CODING_STANDARDS.md](CODING_STANDARDS.md) when writing or reviewing code.
 - **Dogfood**: Use `review-plz` to review changes to this repo as soon as the binary is runnable.
