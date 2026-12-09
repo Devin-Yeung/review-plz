@@ -4,9 +4,14 @@ pub mod render;
 pub mod resolve;
 
 pub use error::ReviewError;
-pub use model::{ResolveWarning, ReviewItem, ReviewReport, Severity, SpanInput};
+pub use model::{
+    CallNode, CallNodeKind, ResolveWarning, ReviewItem, ReviewReport, Severity, SpanInput,
+};
 pub use render::{OutputFormat, RenderOptions, Renderer, render_report};
-pub use resolve::{ResolveOptions, ResolvedReport, Resolver, resolve_report};
+pub use resolve::{
+    CallNodeRef, CallSite, ResolveOptions, ResolvedCallNode, ResolvedReport, Resolver,
+    resolve_report,
+};
 
 /// Parse a JSON string into a [`ReviewReport`].
 pub fn parse_report_json(input: &str) -> Result<ReviewReport, ReviewError> {

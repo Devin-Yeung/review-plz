@@ -2,9 +2,13 @@ use std::fmt::Write;
 
 use anstyle::{AnsiColor, Effects, Style};
 use typed_builder::TypedBuilder;
+use unicode_width::UnicodeWidthStr;
 
-use crate::model::Severity;
-use crate::resolve::{ResolvedFileBlock, ResolvedItem, ResolvedReport, ResolvedSpan};
+use crate::model::{CallNodeKind, Severity};
+use crate::resolve::{
+    CallNodeRef, CallSite, ResolvedCallNode, ResolvedFileBlock, ResolvedItem, ResolvedReport,
+    ResolvedSpan,
+};
 
 /// Output format for rendered review diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,6 +104,7 @@ impl<'a> Renderer<'a> {
     fn render_plain(&self, report: &ResolvedReport) -> String {
         let palette = Palette::new(self.options.color);
         let mut out = String::new();
+        let has_preamble = report.title.is_some() || report.summary.is_some();
 
         if let Some(title) = &report.title {
             let _ = writeln!(out, "{}", palette.bold(title));
@@ -107,7 +112,20 @@ impl<'a> Renderer<'a> {
         if let Some(summary) = &report.summary {
             let _ = writeln!(out, "{summary}");
         }
-        if (report.title.is_some() || report.summary.is_some()) && !report.items.is_empty() {
+
+        if let Some(tree) = &report.call_tree {
+            if has_preamble {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "{}", palette.bold("Call Tree:"));
+            let tree_width = CallTreeRenderer::new(palette).render(tree, &mut out);
+            if !report.items.is_empty() {
+                out.push('\n');
+                let rule = "─".repeat(tree_width.clamp(40, 72));
+                let _ = writeln!(out, "{}", palette.dim(&rule));
+                out.push('\n');
+            }
+        } else if has_preamble && !report.items.is_empty() {
             out.push('\n');
         }
 
@@ -132,23 +150,185 @@ impl<'a> Renderer<'a> {
             let _ = writeln!(out, "{summary}\n");
         }
 
+        if let Some(tree) = &report.call_tree {
+            out.push_str("## Call Tree\n\n```text\n");
+            CallTreeRenderer::new(palette).render(tree, &mut out);
+            out.push_str("```\n");
+            if !report.items.is_empty() {
+                out.push('\n');
+            }
+        }
+
         for (idx, item) in report.items.iter().enumerate() {
             if idx > 0 {
                 out.push('\n');
             }
             let _ = writeln!(
                 out,
-                "### {}[{}]: {}\n",
+                "### {}[{}]: {}",
                 item.severity.as_str(),
                 item.id,
                 item.title
             );
-            out.push_str("```text\n");
+            if !item.call_sites.is_empty() {
+                let _ = writeln!(out, "\n*{}*", format_call_sites(&item.call_sites));
+            }
+            out.push_str("\n```text\n");
             ItemRenderer::new(item, palette).render(&mut out, false);
             out.push_str("```\n");
         }
 
         out
+    }
+}
+
+struct TreeRow<'a> {
+    prefix: String,
+    node: &'a ResolvedCallNode,
+    plain_left_width: usize,
+}
+
+/// Renders a [`ResolvedCallNode`] tree using `/call-tree` notation and right-aligned item badges.
+struct CallTreeRenderer {
+    palette: Palette,
+}
+
+impl CallTreeRenderer {
+    fn new(palette: Palette) -> Self {
+        Self { palette }
+    }
+
+    fn render(&self, root: &ResolvedCallNode, out: &mut String) -> usize {
+        let mut rows = Vec::new();
+        self.collect_rows(root, "", "", true, &mut rows);
+
+        let max_ref_w = rows
+            .iter()
+            .filter(|r| r.node.item_ref.is_some())
+            .map(|r| r.plain_left_width)
+            .max()
+            .unwrap_or(0);
+        let max_all_w = rows.iter().map(|r| r.plain_left_width).max().unwrap_or(0);
+        let badge_col = max_ref_w.max(max_all_w.min(60)) + 2;
+
+        let mut max_rendered_width = 0usize;
+        for row in &rows {
+            let styled_prefix = self.palette.dim(&row.prefix);
+            let styled_body = self.format_node_styled(row.node);
+
+            if let Some(item_ref) = &row.node.item_ref {
+                let gap = badge_col.saturating_sub(row.plain_left_width).max(2);
+                let badge = format_ref_badge(item_ref);
+                let styled_badge = self.palette.primary(item_ref.severity, &badge);
+                let _ = writeln!(
+                    out,
+                    "{styled_prefix}{styled_body}{}{styled_badge}",
+                    " ".repeat(gap)
+                );
+                max_rendered_width =
+                    max_rendered_width.max(row.plain_left_width + gap + badge.width());
+            } else {
+                let _ = writeln!(out, "{styled_prefix}{styled_body}");
+                max_rendered_width = max_rendered_width.max(row.plain_left_width);
+            }
+        }
+
+        max_rendered_width
+    }
+
+    fn collect_rows<'a>(
+        &self,
+        node: &'a ResolvedCallNode,
+        indent: &str,
+        connector: &str,
+        is_root: bool,
+        rows: &mut Vec<TreeRow<'a>>,
+    ) {
+        let prefix = if is_root {
+            String::new()
+        } else {
+            format!("{indent}{connector}")
+        };
+        let plain_body = format_node_plain(node);
+        let plain_left_width = prefix.width() + plain_body.width();
+
+        rows.push(TreeRow {
+            prefix,
+            node,
+            plain_left_width,
+        });
+
+        let child_indent = if is_root {
+            String::new()
+        } else {
+            let ext = if connector == "└── " { "    " } else { "│   " };
+            format!("{indent}{ext}")
+        };
+
+        let last_idx = node.children.len().saturating_sub(1);
+        for (idx, child) in node.children.iter().enumerate() {
+            let child_connector = if idx == last_idx {
+                "└── "
+            } else {
+                "├── "
+            };
+            self.collect_rows(child, &child_indent, child_connector, false, rows);
+        }
+    }
+
+    fn format_node_styled(&self, node: &ResolvedCallNode) -> String {
+        let has_ref = node.item_ref.is_some();
+        let format_name = |name: &str| {
+            if has_ref {
+                self.palette.bold(name)
+            } else {
+                name.to_string()
+            }
+        };
+
+        match node.kind {
+            CallNodeKind::Concurrent => {
+                let tag = self.palette.secondary("[concurrent]");
+                match &node.name {
+                    Some(name) => format!("{tag} {}", format_name(name)),
+                    None => tag,
+                }
+            }
+            CallNodeKind::Outcome => {
+                let arrow = self.palette.frame("=>");
+                let name = node.name.as_deref().unwrap_or("");
+                match &node.label {
+                    Some(label) => format!(
+                        "{} {arrow} {}",
+                        self.palette.secondary(&format!("[{label}]")),
+                        format_name(name)
+                    ),
+                    None => format!("{arrow} {}", format_name(name)),
+                }
+            }
+            CallNodeKind::Effect => {
+                let arrow = self.palette.frame("~>");
+                let name = node.name.as_deref().unwrap_or("");
+                match &node.label {
+                    Some(label) => format!(
+                        "{} {arrow} {}",
+                        self.palette.secondary(&format!("[{label}]")),
+                        format_name(name)
+                    ),
+                    None => format!("{arrow} {}", format_name(name)),
+                }
+            }
+            CallNodeKind::Step => match (&node.label, &node.name) {
+                (Some(label), Some(name)) => format!(
+                    "{} {}",
+                    self.palette.secondary(&format!("[{label}]")),
+                    format_name(name)
+                ),
+                (Some(label), None) => self.palette.secondary(&format!("[{label}]")),
+                (None, Some(name)) => format_name(name),
+                (None, None) => String::new(),
+            },
+        }
     }
 }
 
@@ -190,7 +370,18 @@ impl<'a> ItemRenderer<'a> {
                 self.item.severity,
                 &format!("{}[{}]", self.item.severity.as_str(), self.item.id),
             );
-            let _ = writeln!(out, "{}: {}", sev, self.palette.bold(&self.item.title));
+            if self.item.call_sites.is_empty() {
+                let _ = writeln!(out, "{}: {}", sev, self.palette.bold(&self.item.title));
+            } else {
+                let breadcrumb = format!("({})", format_call_sites(&self.item.call_sites));
+                let _ = writeln!(
+                    out,
+                    "{}: {}  {}",
+                    sev,
+                    self.palette.bold(&self.item.title),
+                    self.palette.dim(&breadcrumb)
+                );
+            }
         }
 
         for (file_idx, block) in self.item.files.iter().enumerate() {
@@ -365,6 +556,68 @@ impl<'a> ItemRenderer<'a> {
 /// Render a [`ResolvedReport`] into a human-readable string.
 pub fn render_report(report: &ResolvedReport, options: &RenderOptions) -> String {
     Renderer::new(options).render(report)
+}
+
+fn format_node_plain(node: &ResolvedCallNode) -> String {
+    match node.kind {
+        CallNodeKind::Concurrent => match &node.name {
+            Some(name) => format!("[concurrent] {name}"),
+            None => "[concurrent]".to_string(),
+        },
+        CallNodeKind::Outcome => {
+            let name = node.name.as_deref().unwrap_or("");
+            match &node.label {
+                Some(label) => format!("[{label}] => {name}"),
+                None => format!("=> {name}"),
+            }
+        }
+        CallNodeKind::Effect => {
+            let name = node.name.as_deref().unwrap_or("");
+            match &node.label {
+                Some(label) => format!("[{label}] ~> {name}"),
+                None => format!("~> {name}"),
+            }
+        }
+        CallNodeKind::Step => match (&node.label, &node.name) {
+            (Some(label), Some(name)) => format!("[{label}] {name}"),
+            (Some(label), None) => format!("[{label}]"),
+            (None, Some(name)) => name.clone(),
+            (None, None) => String::new(),
+        },
+    }
+}
+
+fn format_ref_badge(item_ref: &CallNodeRef) -> String {
+    match item_ref.severity {
+        Severity::Note => format!("[{}]", item_ref.id),
+        other => format!("[{}] ({})", item_ref.id, other.as_str()),
+    }
+}
+
+fn format_call_sites(call_sites: &[CallSite]) -> String {
+    let mut is_entry = false;
+    let mut callers = Vec::new();
+
+    for site in call_sites {
+        match site {
+            CallSite::Entry => is_entry = true,
+            CallSite::Caller {
+                name,
+                item_ref: Some(id),
+            } => callers.push(format!("[{id}] {name}")),
+            CallSite::Caller {
+                name,
+                item_ref: None,
+            } => callers.push(name.clone()),
+        }
+    }
+
+    match (is_entry, callers.is_empty()) {
+        (true, true) => "entry".to_string(),
+        (false, false) => format!("called by {}", callers.join(", ")),
+        (true, false) => format!("entry; called by {}", callers.join(", ")),
+        (false, true) => String::new(),
+    }
 }
 
 fn format_file_header_location(block: &ResolvedFileBlock) -> String {

@@ -71,6 +71,18 @@ pub enum ReviewError {
         start: usize,
         end: usize,
     },
+
+    #[error("duplicate review item id `{id}`")]
+    DuplicateItemId { id: String },
+
+    #[error("call tree node references unknown item id `{item_ref}`")]
+    UnknownCallTreeRef {
+        item_ref: String,
+        available_ids: Vec<String>,
+    },
+
+    #[error("invalid call tree node ({kind}): {reason}")]
+    InvalidCallNode { kind: String, reason: String },
 }
 
 impl ReviewError {
@@ -121,6 +133,33 @@ impl ReviewError {
                 "omit `target`/`col_start` for a multi-line span, or omit `end_line` for a single-line span"
                     .to_string(),
             ),
+            Self::DuplicateItemId { id } => Some(format!(
+                "assign a unique `id` to each item (or omit `id` to auto-assign); `{id}` is duplicated"
+            )),
+            Self::UnknownCallTreeRef {
+                item_ref,
+                available_ids,
+            } => {
+                if available_ids.is_empty() {
+                    Some(format!(
+                        "add an item with `\"id\": \"{item_ref}\"` to `items`, or remove `ref` from the call tree node"
+                    ))
+                } else {
+                    Some(format!(
+                        "available item ids: {}; update `ref` to match an `items[].id`",
+                        available_ids.join(", ")
+                    ))
+                }
+            }
+            Self::InvalidCallNode { kind, .. } => match kind.as_str() {
+                "outcome" | "effect" => Some(format!(
+                    "set a non-empty `name` for `{kind}` nodes (e.g. `\"name\": \"400 BadRequest\"`)"
+                )),
+                _ => Some(
+                    "set a non-empty `name` or `label` on `step` nodes, or use `\"kind\": \"concurrent\"`"
+                        .to_string(),
+                ),
+            },
         }
     }
 }

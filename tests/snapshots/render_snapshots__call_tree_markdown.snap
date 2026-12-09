@@ -1,0 +1,68 @@
+---
+source: tests/render_snapshots.rs
+expression: markdown
+---
+# Risk Trace: checkout 超时重试可能导致重复扣款
+
+Tracing idempotency key propagation from HTTP entry to Stripe and DB.
+
+## Call Tree
+
+```text
+OrderController::checkout                                     [N1]
+├── check_cart_valid
+│   └── [invalid] => 400 BadRequest
+├── payment_gateway.charge                                    [N2] (warning)
+│   ├── [declined] => 402 PaymentRequired
+│   └── [approved]
+│       ├── order_repo.mark_paid                              [N3] (error)
+│       │   └── [db_timeout] => 500 (客户端重试 -> 重复扣款)
+│       └── [concurrent]
+│           ├── ~> receipt_worker.send_email
+│           └── ~> analytics.record_purchase
+└── => 200 OK
+```
+
+### note[N1]: OrderController::checkout
+
+*entry*
+
+```text
+  ╭─[src/api/checkout.rs:8]
+ 2│     let key = req.header("Idempotency-Key");
+  │               ----------------------------- 可选 header，客户端未传时为 None
+  ⋮
+ 8│     let receipt = self.payment_gateway.charge(&order, key).await?;
+  │                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ ---> [N2]
+  ⋮
+12│     self.order_repo.mark_paid(order.id, receipt.id).await?;
+  │     ----------------------------------------------- ---> [N3] 无事务回滚
+  ╰─
+```
+
+### warning[N2]: PaymentGateway::charge
+
+*called by [N1] OrderController::checkout*
+
+```text
+  ╭─[src/payment/gateway.rs:2]
+ 2│     let req_key = key.map(str::to_string).unwrap_or_else(Uuid::new_v4);
+  │                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 缺省时现造 UUID，幂等失效
+  ⋮
+ 7│     self.http.post("/charges").header("Idempotency-Key", req_key)
+  │                                                          ------- 发往 Stripe
+  ╰─
+```
+
+### error[N3]: OrderRepo::mark_paid
+
+*called by [N2] payment_gateway.charge*
+
+```text
+  ╭─[src/repo/order.rs:2]
+ 2│     sqlx::query("UPDATE orders SET status='paid' WHERE id=$1")
+  │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ DB 超时返回 500，但 [N2] 已扣款
+  ╰─
+   = note: 若客户端未传 Idempotency-Key，DB 超时后的重试会在 [N2] 生成新 key 导致二次扣款。
+   = help: 在 [N1] 强制要求或基于 order.id 派生稳定的 idempotency_key。
+```

@@ -15,8 +15,75 @@ pub struct ReviewReport {
     #[builder(default, setter(strip_option, into))]
     pub summary: Option<String>,
 
+    /// Optional call tree mapping control flow and linking nodes to `items` via `ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option))]
+    pub call_tree: Option<CallNode>,
+
     /// Ordered list of diagnostic-style review comments.
     pub items: Vec<ReviewItem>,
+}
+
+/// Semantic kind of a node in a [`CallNode`] tree (follows `/call-tree` notation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CallNodeKind {
+    /// A step on the execution path (or a standalone `[label]` branch when `name` is omitted).
+    #[default]
+    Step,
+    /// A terminal outcome (`=> <name>`), such as a return, error, or HTTP response.
+    Outcome,
+    /// A side effect or hand-off (`~> <name>`), such as persistence, event publish, or async job.
+    Effect,
+    /// A `[concurrent]` grouping node whose direct children execute concurrently.
+    Concurrent,
+}
+
+impl CallNodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Step => "step",
+            Self::Outcome => "outcome",
+            Self::Effect => "effect",
+            Self::Concurrent => "concurrent",
+        }
+    }
+}
+
+/// A node in an optional report-level call tree linking execution flow to [`ReviewItem`] evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TypedBuilder)]
+pub struct CallNode {
+    /// Step, outcome, or effect text (optional for standalone `[label]` or `concurrent` nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option, into))]
+    pub name: Option<String>,
+
+    /// Optional `[label]` path context (condition, state, choice, phase, or entry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option, into))]
+    pub label: Option<String>,
+
+    /// Semantic node kind: `step` (default), `outcome` (`=>`), `effect` (`~>`), or `concurrent`.
+    #[serde(default)]
+    #[builder(default)]
+    pub kind: CallNodeKind,
+
+    /// Optional [`ReviewItem::id`] linking this node to its diagnostic evidence card.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option, into))]
+    pub item_ref: Option<String>,
+
+    /// Ordered child steps or branches under this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub children: Vec<CallNode>,
+}
+
+impl CallNode {
+    /// Count total nodes in this subtree (including self).
+    pub fn node_count(&self) -> usize {
+        1 + self.children.iter().map(Self::node_count).sum::<usize>()
+    }
 }
 
 /// Severity / category of a review comment.
@@ -147,6 +214,24 @@ impl ReviewReport {
         Self::builder()
             .title("Review: parser boundary checks")
             .summary("Found 1 potential panic and verified its caller context.")
+            .call_tree(
+                CallNode::builder()
+                    .name("api::handle")
+                    .children(vec![
+                        CallNode::builder()
+                            .name("parser::parse_entry")
+                            .item_ref("R1")
+                            .children(vec![
+                                CallNode::builder()
+                                    .label("empty tokens")
+                                    .kind(CallNodeKind::Outcome)
+                                    .name("panic!")
+                                    .build(),
+                            ])
+                            .build(),
+                    ])
+                    .build(),
+            )
             .items(vec![
                 ReviewItem::builder()
                     .id("R1")

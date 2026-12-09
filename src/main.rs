@@ -154,6 +154,8 @@ struct CheckJsonOutput {
     ok: bool,
     items: usize,
     spans: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_tree_nodes: Option<usize>,
     warnings: Vec<review_plz::ResolveWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<CheckJsonError>,
@@ -258,6 +260,7 @@ fn run_check(
 
     let item_count = report.items.len();
     let span_count: usize = report.items.iter().map(|i| i.spans.len()).sum();
+    let call_tree_nodes = report.call_tree.as_ref().map(review_plz::CallNode::node_count);
 
     let resolve_opts = ResolveOptions::builder().root(root).strict(strict).build();
     match resolve_report(&report, &resolve_opts) {
@@ -268,18 +271,29 @@ fn run_check(
                         eprintln!("warning: {}", warning.message);
                         eprintln!("Hint: {}", warning.hint);
                     }
-                    println!(
-                        "ok: {} item(s), {} span(s), {} warning(s)",
-                        item_count,
-                        span_count,
-                        resolved.warnings.len()
-                    );
+                    if let Some(nodes) = call_tree_nodes {
+                        println!(
+                            "ok: {} item(s), {} span(s), {} call-tree node(s), {} warning(s)",
+                            item_count,
+                            span_count,
+                            nodes,
+                            resolved.warnings.len()
+                        );
+                    } else {
+                        println!(
+                            "ok: {} item(s), {} span(s), {} warning(s)",
+                            item_count,
+                            span_count,
+                            resolved.warnings.len()
+                        );
+                    }
                 }
                 CheckFormatArg::Json => {
                     let payload = CheckJsonOutput {
                         ok: true,
                         items: item_count,
                         spans: span_count,
+                        call_tree_nodes,
                         warnings: resolved.warnings,
                         error: None,
                     };
@@ -300,6 +314,7 @@ fn emit_check_error(format: CheckFormatArg, err: anyhow::Error) -> Result<ExitCo
                 ok: false,
                 items: 0,
                 spans: 0,
+                call_tree_nodes: None,
                 warnings: Vec::new(),
                 error: Some(CheckJsonError {
                     message: err.to_string(),

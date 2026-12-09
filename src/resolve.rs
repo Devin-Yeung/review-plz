@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,7 +6,9 @@ use typed_builder::TypedBuilder;
 use unicode_width::UnicodeWidthChar;
 
 use crate::error::ReviewError;
-use crate::model::{ResolveWarning, ReviewItem, ReviewReport, Severity, SpanInput};
+use crate::model::{
+    CallNode, CallNodeKind, ResolveWarning, ReviewItem, ReviewReport, Severity, SpanInput,
+};
 
 /// Configuration for loading source files and resolving review spans.
 #[derive(Debug, Clone, TypedBuilder)]
@@ -37,8 +39,36 @@ pub struct ResolveOptions {
 pub struct ResolvedReport {
     pub title: Option<String>,
     pub summary: Option<String>,
+    pub call_tree: Option<ResolvedCallNode>,
     pub items: Vec<ResolvedItem>,
     pub warnings: Vec<ResolveWarning>,
+}
+
+/// Resolved call-tree node with validated reference metadata.
+#[derive(Debug, Clone)]
+pub struct ResolvedCallNode {
+    pub name: Option<String>,
+    pub label: Option<String>,
+    pub kind: CallNodeKind,
+    pub item_ref: Option<CallNodeRef>,
+    pub children: Vec<ResolvedCallNode>,
+}
+
+/// Resolved link from a call-tree node to its diagnostic item.
+#[derive(Debug, Clone)]
+pub struct CallNodeRef {
+    pub id: String,
+    pub severity: Severity,
+}
+
+/// Relationship between a [`ResolvedItem`] and the enclosing call tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallSite {
+    Entry,
+    Caller {
+        name: String,
+        item_ref: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +79,7 @@ pub struct ResolvedItem {
     pub message: Option<String>,
     pub help: Option<String>,
     pub context_lines: usize,
+    pub call_sites: Vec<CallSite>,
     pub files: Vec<ResolvedFileBlock>,
 }
 
@@ -140,13 +171,32 @@ impl<'a> Resolver<'a> {
 
     pub fn resolve(mut self, report: &ReviewReport) -> Result<ResolvedReport, ReviewError> {
         let mut resolved_items = Vec::with_capacity(report.items.len());
+        let mut seen_ids = HashSet::with_capacity(report.items.len());
+        let mut item_index = HashMap::with_capacity(report.items.len());
+        let mut available_ids = Vec::with_capacity(report.items.len());
+
         for (idx, item) in report.items.iter().enumerate() {
-            resolved_items.push(self.resolve_item(item, idx)?);
+            let resolved = self.resolve_item(item, idx)?;
+            if !seen_ids.insert(resolved.id.clone()) {
+                return Err(ReviewError::DuplicateItemId { id: resolved.id });
+            }
+            item_index.insert(resolved.id.clone(), idx);
+            available_ids.push(resolved.id.clone());
+            resolved_items.push(resolved);
         }
+
+        let call_tree = match &report.call_tree {
+            Some(tree) => Some(
+                CallTreeResolver::new(&mut resolved_items, &item_index, &available_ids)
+                    .resolve(tree)?,
+            ),
+            None => None,
+        };
 
         Ok(ResolvedReport {
             title: report.title.clone(),
             summary: report.summary.clone(),
+            call_tree,
             items: resolved_items,
             warnings: self.warnings,
         })
@@ -199,6 +249,7 @@ impl<'a> Resolver<'a> {
             message: item.message.clone(),
             help: item.help.clone(),
             context_lines,
+            call_sites: Vec::new(),
             files,
         })
     }
@@ -462,6 +513,137 @@ pub fn resolve_report(
     options: &ResolveOptions,
 ) -> Result<ResolvedReport, ReviewError> {
     Resolver::new(options).resolve(report)
+}
+
+#[derive(Debug, Clone)]
+struct CallerContext {
+    name: String,
+    item_ref: Option<String>,
+}
+
+/// Validates a [`CallNode`] tree against resolved items and records caller breadcrumbs.
+struct CallTreeResolver<'a> {
+    items: &'a mut [ResolvedItem],
+    item_index: &'a HashMap<String, usize>,
+    available_ids: &'a [String],
+}
+
+impl<'a> CallTreeResolver<'a> {
+    fn new(
+        items: &'a mut [ResolvedItem],
+        item_index: &'a HashMap<String, usize>,
+        available_ids: &'a [String],
+    ) -> Self {
+        Self {
+            items,
+            item_index,
+            available_ids,
+        }
+    }
+
+    fn resolve(mut self, root: &CallNode) -> Result<ResolvedCallNode, ReviewError> {
+        self.resolve_node(root, None)
+    }
+
+    fn resolve_node(
+        &mut self,
+        node: &CallNode,
+        enclosing_caller: Option<&CallerContext>,
+    ) -> Result<ResolvedCallNode, ReviewError> {
+        let name = node
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let label = node
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        Self::validate_node_fields(node.kind, name.as_deref(), label.as_deref())?;
+
+        let item_ref = match &node.item_ref {
+            Some(raw_ref) => {
+                let ref_id = raw_ref.trim();
+                let Some(&idx) = self.item_index.get(ref_id) else {
+                    return Err(ReviewError::UnknownCallTreeRef {
+                        item_ref: raw_ref.clone(),
+                        available_ids: self.available_ids.to_vec(),
+                    });
+                };
+
+                let call_site = match enclosing_caller {
+                    Some(caller) => CallSite::Caller {
+                        name: caller.name.clone(),
+                        item_ref: caller.item_ref.clone(),
+                    },
+                    None => CallSite::Entry,
+                };
+                let item = &mut self.items[idx];
+                if !item.call_sites.contains(&call_site) {
+                    item.call_sites.push(call_site);
+                }
+
+                Some(CallNodeRef {
+                    id: item.id.clone(),
+                    severity: item.severity,
+                })
+            }
+            None => None,
+        };
+
+        let next_caller = match (node.kind, &name) {
+            (CallNodeKind::Concurrent, _) => enclosing_caller.cloned(),
+            (_, Some(node_name)) => Some(CallerContext {
+                name: node_name.clone(),
+                item_ref: item_ref.as_ref().map(|r| r.id.clone()),
+            }),
+            (_, None) => enclosing_caller.cloned(),
+        };
+
+        let mut children = Vec::with_capacity(node.children.len());
+        for child in &node.children {
+            children.push(self.resolve_node(child, next_caller.as_ref())?);
+        }
+
+        Ok(ResolvedCallNode {
+            name,
+            label,
+            kind: node.kind,
+            item_ref,
+            children,
+        })
+    }
+
+    fn validate_node_fields(
+        kind: CallNodeKind,
+        name: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<(), ReviewError> {
+        match kind {
+            CallNodeKind::Step => {
+                if name.is_none() && label.is_none() {
+                    return Err(ReviewError::InvalidCallNode {
+                        kind: kind.as_str().to_string(),
+                        reason: "step node must specify `name` or `label`".to_string(),
+                    });
+                }
+            }
+            CallNodeKind::Outcome | CallNodeKind::Effect => {
+                if name.is_none() {
+                    return Err(ReviewError::InvalidCallNode {
+                        kind: kind.as_str().to_string(),
+                        reason: "node requires a non-empty `name`".to_string(),
+                    });
+                }
+            }
+            CallNodeKind::Concurrent => {}
+        }
+        Ok(())
+    }
 }
 
 fn find_nth_occurrence(haystack: &str, needle: &str, occurrence: usize) -> Option<(usize, usize)> {
