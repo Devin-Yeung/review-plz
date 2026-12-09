@@ -1,6 +1,7 @@
 use std::fs;
 
 use assert_cmd::Command;
+use indoc::indoc;
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -34,7 +35,11 @@ fn render_reads_stdin_and_defaults_to_plain_without_ansi() {
     let dir = TempDir::new().unwrap();
     fs::write(
         dir.path().join("demo.rs"),
-        "fn main() {\n    let v = vec![1].pop().unwrap();\n}\n",
+        indoc! {r#"
+            fn main() {
+                let v = vec![1].pop().unwrap();
+            }
+        "#},
     )
     .unwrap();
 
@@ -68,7 +73,12 @@ fn strict_mode_fails_with_exit_code_1_and_hint_on_line_drift() {
     let dir = TempDir::new().unwrap();
     fs::write(
         dir.path().join("demo.rs"),
-        "fn a() {}\nfn b() {\n    risky();\n}\n",
+        indoc! {r#"
+            fn a() {}
+            fn b() {
+                risky();
+            }
+        "#},
     )
     .unwrap();
 

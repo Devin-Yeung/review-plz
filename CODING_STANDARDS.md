@@ -12,3 +12,7 @@ Group related state and operations into a struct with associated methods so exec
 ## Multi-Field Configuration
 
 Derive `TypedBuilder` for configuration and payload structs with multiple optional or defaulted fields.
+
+## Multi-Line String Literals
+
+Use `indoc!` (paired with raw strings `r#"..."#` when quotes or backslashes appear) for multi-line fixtures, help text, and embedded snippets so indentation stays aligned with surrounding code and escapes are avoided.

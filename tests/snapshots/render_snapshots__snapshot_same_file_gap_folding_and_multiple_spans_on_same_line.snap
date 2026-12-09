@@ -4,14 +4,14 @@ expression: rendered
 ---
 suggestion[R1]: Duplicate call and early return
   ╭─[src/math.rs:3]
- 2│     let line_2 = 2;
+ 2│     let scale = 2;
  3│     let sum = compute(a, b) + compute(c, d);
   │               ^^^^^^^^^^^^^ first call
   │                               ------------- second call on same line
- 4│     let line_4 = 4;
+ 4│     let adjusted = sum * scale;
   ⋮
-16│     let line_16 = 16;
-17│     return sum;
+10│     let _ = final_val;
+11│     return sum;
   │     ----------- tail expression can omit `return`
-18│     let line_18 = 18;
+12│ }
   ╰─

@@ -1,4 +1,5 @@
 use std::fs;
+use indoc::indoc;
 use tempfile::TempDir;
 
 use review_plz::{
@@ -20,23 +21,23 @@ fn snapshot_cross_file_plain_diagnostic() {
     write_fixture(
         &dir,
         "src/parser.rs",
-        "\
-pub fn parse_entry(tokens: &[&str]) -> Option<String> {
-    let mode = \"strict\";
-    let head = tokens.first().unwrap();
-    Some(format!(\"{mode}:{head}\"))
-}
-",
+        indoc! {r#"
+            pub fn parse_entry(tokens: &[&str]) -> Option<String> {
+                let mode = "strict";
+                let head = tokens.first().unwrap();
+                Some(format!("{mode}:{head}"))
+            }
+        "#},
     );
     write_fixture(
         &dir,
         "src/api.rs",
-        "\
-pub fn handle(tokens: &[&str]) -> Option<String> {
-    // empty slice check removed in refactor
-    parser::parse_entry(tokens)
-}
-",
+        indoc! {r#"
+            pub fn handle(tokens: &[&str]) -> Option<String> {
+                // empty slice check removed in refactor
+                parser::parse_entry(tokens)
+            }
+        "#},
     );
 
     let report = ReviewReport::builder()
@@ -82,15 +83,24 @@ pub fn handle(tokens: &[&str]) -> Option<String> {
 #[test]
 fn snapshot_same_file_gap_folding_and_multiple_spans_on_same_line() {
     let dir = TempDir::new().unwrap();
-    let mut lines = String::new();
-    for i in 1..=20 {
-        match i {
-            3 => lines.push_str("    let sum = compute(a, b) + compute(c, d);\n"),
-            17 => lines.push_str("    return sum;\n"),
-            _ => lines.push_str(&format!("    let line_{i} = {i};\n")),
-        }
-    }
-    write_fixture(&dir, "src/math.rs", &lines);
+    write_fixture(
+        &dir,
+        "src/math.rs",
+        indoc! {r#"
+            pub fn total(a: i32, b: i32, c: i32, d: i32) -> i32 {
+                let scale = 2;
+                let sum = compute(a, b) + compute(c, d);
+                let adjusted = sum * scale;
+                let clamped = adjusted.max(0);
+                let normalized = clamped / scale;
+                let offset = 1;
+                let result = normalized + offset;
+                let final_val = result - offset;
+                let _ = final_val;
+                return sum;
+            }
+        "#},
+    );
 
     let report = ReviewReport::builder()
         .items(vec![
@@ -114,7 +124,7 @@ fn snapshot_same_file_gap_folding_and_multiple_spans_on_same_line() {
                         .build(),
                     SpanInput::builder()
                         .file("src/math.rs")
-                        .line(17)
+                        .line(11)
                         .target("return sum;")
                         .label("tail expression can omit `return`")
                         .primary(false)
@@ -141,14 +151,14 @@ fn snapshot_multiline_span() {
     write_fixture(
         &dir,
         "src/worker.rs",
-        "\
-async fn run(state: &Mutex<State>) {
-    let guard = state.lock().unwrap();
-    let id = guard.next_id();
-    fetch(id).await;
-    drop(guard);
-}
-",
+        indoc! {r#"
+            async fn run(state: &Mutex<State>) {
+                let guard = state.lock().unwrap();
+                let id = guard.next_id();
+                fetch(id).await;
+                drop(guard);
+            }
+        "#},
     );
 
     let report = ReviewReport::builder()
@@ -187,12 +197,13 @@ fn snapshot_cjk_and_tab_alignment() {
     write_fixture(
         &dir,
         "src/i18n.rs",
-        "\
-fn greet() {
-\tlet msg = \"你好世界\"; // unwrap() 检查
-\tprintln!(\"{msg}\");
-}
-",
+        &indoc! {r#"
+            fn greet() {
+                let msg = "你好世界"; // unwrap() 检查
+                println!("{msg}");
+            }
+        "#}
+        .replace("    ", "\t"),
     );
 
     let report = ReviewReport::builder()
@@ -236,11 +247,11 @@ fn snapshot_markdown_output() {
     write_fixture(
         &dir,
         "src/lib.rs",
-        "\
-pub fn add(a: i32, b: i32) -> i32 {
-    a + b
-}
-",
+        indoc! {r#"
+            pub fn add(a: i32, b: i32) -> i32 {
+                a + b
+            }
+        "#},
     );
 
     let report = ReviewReport::builder()
@@ -283,12 +294,12 @@ fn fuzzy_snap_emits_warning_and_resolves_in_non_strict_mode() {
     write_fixture(
         &dir,
         "src/demo.rs",
-        "\
-fn alpha() {}
-fn beta() {
-    let x = risky();
-}
-",
+        indoc! {r#"
+            fn alpha() {}
+            fn beta() {
+                let x = risky();
+            }
+        "#},
     );
 
     let report = ReviewReport::builder()
@@ -326,7 +337,14 @@ fn header_anchors_to_primary_span_even_when_secondary_appears_earlier() {
     write_fixture(
         &dir,
         "src/flow.rs",
-        "fn caller() {\n    callee();\n}\nfn callee() {\n    panic!();\n}\n",
+        indoc! {r#"
+            fn caller() {
+                callee();
+            }
+            fn callee() {
+                panic!();
+            }
+        "#},
     );
 
     let report = ReviewReport::builder()

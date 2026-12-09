@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use indoc::indoc;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -18,18 +19,19 @@ use review_plz::{
     name = "review-plz",
     version,
     about = "Render agent-authored review comments into Rust-diagnostic-style views.",
-    after_help = "\
-Examples:
-  # Inspect the input JSON contract or print a starter payload
-  review-plz schema
-  review-plz schema --example
+    after_help = indoc! {r#"
+        Examples:
+          # Inspect the input JSON contract or print a starter payload
+          review-plz schema
+          review-plz schema --example
 
-  # Validate a review payload against local source files
-  review-plz check --input review.json --root .
+          # Validate a review payload against local source files
+          review-plz check --input review.json --root .
 
-  # Render a review from stdin to plain text or Markdown
-  cat review.json | review-plz render --format plain
-  review-plz render --input review.json --format markdown"
+          # Render a review from stdin to plain text or Markdown
+          cat review.json | review-plz render --format plain
+          review-plz render --input review.json --format markdown
+    "#}
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,11 +41,12 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Render a review JSON payload into Rust-diagnostic-style views.
-    #[command(after_help = "\
-Examples:
-  cat review.json | review-plz render
-  review-plz render --input review.json --root /path/to/repo --format markdown
-  review-plz render --input review.json --color always --context 3 --strict")]
+    #[command(after_help = indoc! {r#"
+        Examples:
+          cat review.json | review-plz render
+          review-plz render --input review.json --root /path/to/repo --format markdown
+          review-plz render --input review.json --color always --context 3 --strict
+    "#})]
     Render {
         /// Path to review JSON file, or `-` to read from stdin.
         #[arg(short, long, default_value = "-")]
@@ -71,11 +74,12 @@ Examples:
     },
 
     /// Validate a review JSON payload and verify all file/line/target spans resolve.
-    #[command(after_help = "\
-Examples:
-  cat review.json | review-plz check
-  review-plz check --input review.json --root . --strict
-  review-plz check --input review.json --format json")]
+    #[command(after_help = indoc! {r#"
+        Examples:
+          cat review.json | review-plz check
+          review-plz check --input review.json --root . --strict
+          review-plz check --input review.json --format json
+    "#})]
     Check {
         /// Path to review JSON file, or `-` to read from stdin.
         #[arg(short, long, default_value = "-")]
@@ -95,10 +99,11 @@ Examples:
     },
 
     /// Print the JSON Schema (or a runnable example) for review-plz input.
-    #[command(after_help = "\
-Examples:
-  review-plz schema
-  review-plz schema --example")]
+    #[command(after_help = indoc! {r#"
+        Examples:
+          review-plz schema
+          review-plz schema --example
+    "#})]
     Schema {
         /// Print a minimal, valid example review JSON instead of the JSON Schema.
         #[arg(long)]
