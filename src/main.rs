@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -10,8 +10,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use review_plz::{
-    OutputFormat, RenderOptions, ResolveOptions, ReviewError, ReviewReport, parse_report_json,
-    render_report, report_json_schema, resolve_report,
+    OutputFormat, ReportCounts, ResolveOptions, ResolveWarning, ReviewError, ReviewReport,
+    parse_report_json, render_report, report_example_json, report_json_schema, resolve_report,
 };
 
 #[derive(Debug, Parser)]
@@ -117,11 +117,13 @@ enum RenderFormatArg {
     Markdown,
 }
 
-impl From<RenderFormatArg> for OutputFormat {
-    fn from(value: RenderFormatArg) -> Self {
-        match value {
-            RenderFormatArg::Plain => Self::Plain,
-            RenderFormatArg::Markdown => Self::Markdown,
+impl RenderFormatArg {
+    fn into_output_format(self, color: ColorChoice, stdout_is_tty: bool) -> OutputFormat {
+        match self {
+            Self::Plain => OutputFormat::Plain {
+                color: color.should_color(stdout_is_tty),
+            },
+            Self::Markdown => OutputFormat::Markdown,
         }
     }
 }
@@ -140,11 +142,11 @@ enum ColorChoice {
 }
 
 impl ColorChoice {
-    fn should_color_stdout(self) -> bool {
+    fn should_color(self, stdout_is_tty: bool) -> bool {
         match self {
             Self::Always => true,
             Self::Never => false,
-            Self::Auto => io::stdout().is_terminal(),
+            Self::Auto => stdout_is_tty,
         }
     }
 }
@@ -156,7 +158,7 @@ struct CheckJsonOutput {
     spans: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     call_tree_nodes: Option<usize>,
-    warnings: Vec<review_plz::ResolveWarning>,
+    warnings: Vec<ResolveWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<CheckJsonError>,
 }
@@ -166,165 +168,6 @@ struct CheckJsonError {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
-}
-
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-
-    match run(cli) {
-        Ok(code) => code,
-        Err(err) => {
-            eprintln!("error: {err}");
-            if let Some(hint) = extract_hint(&err) {
-                eprintln!("Hint: {hint}");
-            }
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn run(cli: Cli) -> Result<ExitCode> {
-    match cli.command {
-        Commands::Schema { example } => {
-            if example {
-                let json = serde_json::to_string_pretty(&ReviewReport::example())?;
-                println!("{json}");
-            } else {
-                println!("{}", report_json_schema());
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-
-        Commands::Render {
-            input,
-            root,
-            format,
-            color,
-            context,
-            strict,
-        } => {
-            let raw = read_input(&input)?;
-            let report = parse_report_json(&raw)?;
-            let resolve_opts = ResolveOptions::builder()
-                .root(root)
-                .context_lines(context)
-                .strict(strict)
-                .build();
-            let resolved = resolve_report(&report, &resolve_opts)?;
-
-            for warning in &resolved.warnings {
-                eprintln!("warning: {}", warning.message);
-                eprintln!("Hint: {}", warning.hint);
-            }
-
-            let output_format: OutputFormat = format.into();
-            let use_color =
-                matches!(output_format, OutputFormat::Plain) && color.should_color_stdout();
-            let render_opts = RenderOptions::builder()
-                .format(output_format)
-                .color(use_color)
-                .build();
-            let rendered = render_report(&resolved, &render_opts);
-            print!("{rendered}");
-            Ok(ExitCode::SUCCESS)
-        }
-
-        Commands::Check {
-            input,
-            root,
-            format,
-            strict,
-        } => run_check(&input, root, format, strict),
-    }
-}
-
-fn run_check(
-    input: &str,
-    root: PathBuf,
-    format: CheckFormatArg,
-    strict: bool,
-) -> Result<ExitCode> {
-    let raw = match read_input(input) {
-        Ok(raw) => raw,
-        Err(err) => {
-            return emit_check_error(format, err);
-        }
-    };
-
-    let report = match parse_report_json(&raw) {
-        Ok(report) => report,
-        Err(err) => {
-            return emit_check_error(format, err.into());
-        }
-    };
-
-    let item_count = report.items.len();
-    let span_count: usize = report.items.iter().map(|i| i.spans.len()).sum();
-    let call_tree_nodes = report.call_tree.as_ref().map(review_plz::CallNode::node_count);
-
-    let resolve_opts = ResolveOptions::builder().root(root).strict(strict).build();
-    match resolve_report(&report, &resolve_opts) {
-        Ok(resolved) => {
-            match format {
-                CheckFormatArg::Plain => {
-                    for warning in &resolved.warnings {
-                        eprintln!("warning: {}", warning.message);
-                        eprintln!("Hint: {}", warning.hint);
-                    }
-                    if let Some(nodes) = call_tree_nodes {
-                        println!(
-                            "ok: {} item(s), {} span(s), {} call-tree node(s), {} warning(s)",
-                            item_count,
-                            span_count,
-                            nodes,
-                            resolved.warnings.len()
-                        );
-                    } else {
-                        println!(
-                            "ok: {} item(s), {} span(s), {} warning(s)",
-                            item_count,
-                            span_count,
-                            resolved.warnings.len()
-                        );
-                    }
-                }
-                CheckFormatArg::Json => {
-                    let payload = CheckJsonOutput {
-                        ok: true,
-                        items: item_count,
-                        spans: span_count,
-                        call_tree_nodes,
-                        warnings: resolved.warnings,
-                        error: None,
-                    };
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Err(err) => emit_check_error(format, err.into()),
-    }
-}
-
-fn emit_check_error(format: CheckFormatArg, err: anyhow::Error) -> Result<ExitCode> {
-    match format {
-        CheckFormatArg::Plain => Err(err),
-        CheckFormatArg::Json => {
-            let payload = CheckJsonOutput {
-                ok: false,
-                items: 0,
-                spans: 0,
-                call_tree_nodes: None,
-                warnings: Vec::new(),
-                error: Some(CheckJsonError {
-                    message: err.to_string(),
-                    hint: extract_hint(&err),
-                }),
-            };
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-            Ok(ExitCode::from(1))
-        }
-    }
 }
 
 #[derive(Debug, Error)]
@@ -347,22 +190,214 @@ impl CliInputError {
     }
 }
 
-fn read_input(input: &str) -> Result<String> {
-    if input == "-" {
-        let mut buf = String::new();
-        io::stdin()
-            .read_to_string(&mut buf)
-            .context("failed to read review JSON from stdin")?;
-        Ok(buf)
-    } else {
-        fs::read_to_string(input).map_err(|source| {
-            CliInputError::ReadFile {
-                path: input.to_string(),
-                source,
-            }
-            .into()
-        })
+/// Orchestrates CLI subcommands over injected stdio streams and TTY capability.
+struct CliRunner<R, W, E> {
+    stdin: R,
+    stdout: W,
+    stderr: E,
+    stdout_is_tty: bool,
+}
+
+impl<R: Read, W: Write, E: Write> CliRunner<R, W, E> {
+    fn new(stdin: R, stdout: W, stderr: E, stdout_is_tty: bool) -> Self {
+        Self {
+            stdin,
+            stdout,
+            stderr,
+            stdout_is_tty,
+        }
     }
+
+    fn execute(&mut self, cli: Cli) -> ExitCode {
+        match self.run(cli) {
+            Ok(code) => code,
+            Err(err) => {
+                let _ = writeln!(self.stderr, "error: {err}");
+                if let Some(hint) = extract_hint(&err) {
+                    let _ = writeln!(self.stderr, "Hint: {hint}");
+                }
+                ExitCode::from(1)
+            }
+        }
+    }
+
+    fn run(&mut self, cli: Cli) -> Result<ExitCode> {
+        match cli.command {
+            Commands::Schema { example } => self.run_schema(example),
+            Commands::Render {
+                input,
+                root,
+                format,
+                color,
+                context,
+                strict,
+            } => self.run_render(&input, root, format, color, context, strict),
+            Commands::Check {
+                input,
+                root,
+                format,
+                strict,
+            } => self.run_check(&input, root, format, strict),
+        }
+    }
+
+    fn run_schema(&mut self, example: bool) -> Result<ExitCode> {
+        let output = if example {
+            report_example_json()
+        } else {
+            report_json_schema()
+        };
+        writeln!(self.stdout, "{output}")?;
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn run_render(
+        &mut self,
+        input: &str,
+        root: PathBuf,
+        format: RenderFormatArg,
+        color: ColorChoice,
+        context: usize,
+        strict: bool,
+    ) -> Result<ExitCode> {
+        let (report, _) = self.load_and_parse(input)?;
+        let resolve_opts = ResolveOptions::builder()
+            .root(root)
+            .context_lines(context)
+            .strict(strict)
+            .build();
+        let resolved = resolve_report(&report, &resolve_opts)?;
+
+        self.emit_warnings(resolved.warnings())?;
+
+        let output_format = format.into_output_format(color, self.stdout_is_tty);
+        let rendered = render_report(&resolved, output_format);
+        write!(self.stdout, "{rendered}")?;
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn run_check(
+        &mut self,
+        input: &str,
+        root: PathBuf,
+        format: CheckFormatArg,
+        strict: bool,
+    ) -> Result<ExitCode> {
+        let (report, counts) = match self.load_and_parse(input) {
+            Ok(parsed) => parsed,
+            Err(err) => return self.emit_check_error(format, None, err),
+        };
+
+        let resolve_opts = ResolveOptions::builder().root(root).strict(strict).build();
+        match resolve_report(&report, &resolve_opts) {
+            Ok(resolved) => {
+                match format {
+                    CheckFormatArg::Plain => {
+                        self.emit_warnings(resolved.warnings())?;
+                        if let Some(nodes) = counts.call_tree_nodes {
+                            writeln!(
+                                self.stdout,
+                                "ok: {} item(s), {} span(s), {} call-tree node(s), {} warning(s)",
+                                counts.items,
+                                counts.spans,
+                                nodes,
+                                resolved.warnings().len()
+                            )?;
+                        } else {
+                            writeln!(
+                                self.stdout,
+                                "ok: {} item(s), {} span(s), {} warning(s)",
+                                counts.items,
+                                counts.spans,
+                                resolved.warnings().len()
+                            )?;
+                        }
+                    }
+                    CheckFormatArg::Json => {
+                        let payload = CheckJsonOutput {
+                            ok: true,
+                            items: counts.items,
+                            spans: counts.spans,
+                            call_tree_nodes: counts.call_tree_nodes,
+                            warnings: resolved.into_warnings(),
+                            error: None,
+                        };
+                        writeln!(self.stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(err) => self.emit_check_error(format, Some(counts), err.into()),
+        }
+    }
+
+    fn load_and_parse(&mut self, input: &str) -> Result<(ReviewReport, ReportCounts)> {
+        let raw = self.read_input(input)?;
+        let report = parse_report_json(&raw)?;
+        let counts = report.counts();
+        Ok((report, counts))
+    }
+
+    fn read_input(&mut self, input: &str) -> Result<String> {
+        if input == "-" {
+            let mut buf = String::new();
+            self.stdin
+                .read_to_string(&mut buf)
+                .context("failed to read review JSON from stdin")?;
+            Ok(buf)
+        } else {
+            fs::read_to_string(input).map_err(|source| {
+                CliInputError::ReadFile {
+                    path: input.to_string(),
+                    source,
+                }
+                .into()
+            })
+        }
+    }
+
+    fn emit_warnings(&mut self, warnings: &[ResolveWarning]) -> Result<()> {
+        for warning in warnings {
+            writeln!(self.stderr, "warning: {}", warning.message)?;
+            writeln!(self.stderr, "Hint: {}", warning.hint)?;
+        }
+        Ok(())
+    }
+
+    fn emit_check_error(
+        &mut self,
+        format: CheckFormatArg,
+        counts: Option<ReportCounts>,
+        err: anyhow::Error,
+    ) -> Result<ExitCode> {
+        match format {
+            CheckFormatArg::Plain => Err(err),
+            CheckFormatArg::Json => {
+                let counts = counts.unwrap_or_default();
+                let payload = CheckJsonOutput {
+                    ok: false,
+                    items: counts.items,
+                    spans: counts.spans,
+                    call_tree_nodes: counts.call_tree_nodes,
+                    warnings: Vec::new(),
+                    error: Some(CheckJsonError {
+                        message: err.to_string(),
+                        hint: extract_hint(&err),
+                    }),
+                };
+                writeln!(self.stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
+                Ok(ExitCode::from(1))
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let stdout = io::stdout();
+    let is_tty = stdout.is_terminal();
+    let mut runner = CliRunner::new(io::stdin().lock(), stdout.lock(), io::stderr().lock(), is_tty);
+    runner.execute(cli)
 }
 
 fn extract_hint(err: &anyhow::Error) -> Option<String> {
@@ -373,4 +408,165 @@ fn extract_hint(err: &anyhow::Error) -> Option<String> {
         return Some(cli_err.hint().to_string());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn run_cli(args: &[&str], stdin: &str, stdout_is_tty: bool) -> (ExitCode, String, String) {
+        let cli = Cli::try_parse_from(args).expect("valid CLI args");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut runner = CliRunner::new(
+            Cursor::new(stdin.as_bytes()),
+            &mut stdout,
+            &mut stderr,
+            stdout_is_tty,
+        );
+        let code = runner.execute(cli);
+        (
+            code,
+            String::from_utf8(stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        )
+    }
+
+    #[test]
+    fn check_json_preserves_counts_on_resolution_error_and_zeroes_on_invalid_json() {
+        let dir = TempDir::new().unwrap();
+        let missing_file_payload = serde_json::json!({
+            "call_tree": { "name": "entry", "ref": "R1" },
+            "items": [{
+                "id": "R1",
+                "title": "Missing source",
+                "spans": [{ "file": "missing.rs", "line": 1 }]
+            }]
+        })
+        .to_string();
+
+        let (code, stdout, stderr) = run_cli(
+            &[
+                "review-plz",
+                "check",
+                "--root",
+                dir.path().to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+            &missing_file_payload,
+            false,
+        );
+        assert_eq!(code, ExitCode::from(1));
+        assert!(stderr.is_empty());
+        let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["items"], 1);
+        assert_eq!(parsed["spans"], 1);
+        assert_eq!(parsed["call_tree_nodes"], 1);
+        assert!(parsed["error"]["hint"].as_str().unwrap().contains("--root"));
+
+        let (code, stdout, _) = run_cli(
+            &["review-plz", "check", "--format", "json"],
+            "{ not json",
+            false,
+        );
+        assert_eq!(code, ExitCode::from(1));
+        let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["items"], 0);
+        assert_eq!(parsed["spans"], 0);
+        assert!(parsed["call_tree_nodes"].is_null());
+        assert!(
+            parsed["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("review-plz schema --example")
+        );
+    }
+
+    #[test]
+    fn check_plain_emits_summary_and_warnings_on_stderr() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("demo.rs"), "fn a() {}\nfn b() { risky(); }\n").unwrap();
+
+        let payload = serde_json::json!({
+            "items": [{
+                "title": "Drifted",
+                "spans": [{ "file": "demo.rs", "line": 1, "target": "risky()" }]
+            }]
+        })
+        .to_string();
+
+        let (code, stdout, stderr) = run_cli(
+            &["review-plz", "check", "--root", dir.path().to_str().unwrap()],
+            &payload,
+            false,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(stdout.trim(), "ok: 1 item(s), 1 span(s), 1 warning(s)");
+        assert!(stderr.contains("warning: target `risky()` not found on `demo.rs:1`"));
+        assert!(stderr.contains("Hint: update `line` to 2 in `demo.rs`"));
+    }
+
+    #[test]
+    fn render_color_respects_tty_and_never_colors_markdown() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a.rs"), "let x = 1;\n").unwrap();
+        let payload = serde_json::json!({
+            "items": [{
+                "severity": "warning",
+                "title": "Sample",
+                "spans": [{ "file": "a.rs", "line": 1, "target": "1" }]
+            }]
+        })
+        .to_string();
+        let root = dir.path().to_str().unwrap();
+
+        let (code, plain_tty, _) = run_cli(&["review-plz", "render", "--root", root], &payload, true);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(plain_tty.contains("\x1b["));
+
+        let (code, plain_never, _) = run_cli(
+            &["review-plz", "render", "--root", root, "--color", "never"],
+            &payload,
+            true,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!plain_never.contains("\x1b["));
+
+        let (code, markdown_always, _) = run_cli(
+            &[
+                "review-plz",
+                "render",
+                "--root",
+                root,
+                "--format",
+                "markdown",
+                "--color",
+                "always",
+            ],
+            &payload,
+            true,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!markdown_always.contains("\x1b["));
+    }
+
+    #[test]
+    fn missing_input_file_emits_actionable_hint() {
+        let (code, stdout, stderr) = run_cli(
+            &["review-plz", "render", "--input", "/nonexistent/review.json"],
+            "",
+            false,
+        );
+        assert_eq!(code, ExitCode::from(1));
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("failed to read input file"));
+        assert!(stderr.contains("Hint: check the `--input` path"));
+    }
 }

@@ -1,33 +1,27 @@
 use std::fmt::Write;
 
 use anstyle::{AnsiColor, Effects, Style};
-use typed_builder::TypedBuilder;
 use unicode_width::UnicodeWidthStr;
 
-use crate::model::{CallNodeKind, Severity};
+use crate::model::Severity;
 use crate::resolve::{
-    CallNodeRef, CallSite, ResolvedCallNode, ResolvedFileBlock, ResolvedItem, ResolvedReport,
-    ResolvedSpan,
+    CallNodeRef, CallSite, ResolvedCallNode, ResolvedCallNodeBody, ResolvedFileBlock, ResolvedItem,
+    ResolvedReport, ResolvedSpan, SpanGeometry,
 };
 
 /// Output format for rendered review diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
-    #[default]
-    Plain,
+    /// Terminal/plain-text rendering, optionally colored with ANSI sequences.
+    Plain { color: bool },
+    /// Markdown document with fenced diagnostic blocks (never emits ANSI colors).
     Markdown,
 }
 
-/// Configuration for rendering a [`ResolvedReport`].
-#[derive(Debug, Clone, TypedBuilder)]
-pub struct RenderOptions {
-    /// Output format (`Plain` or `Markdown`).
-    #[builder(default)]
-    pub format: OutputFormat,
-
-    /// Emit ANSI escape sequences (only applies to [`OutputFormat::Plain`]).
-    #[builder(default = false)]
-    pub color: bool,
+impl Default for OutputFormat {
+    fn default() -> Self {
+        Self::Plain { color: false }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,25 +78,49 @@ impl Palette {
     }
 }
 
-/// Renders a [`ResolvedReport`] according to [`RenderOptions`].
-pub struct Renderer<'a> {
-    options: &'a RenderOptions,
+/// Accumulates styled output alongside its exact unstyled terminal display width.
+struct StyledText {
+    styled: String,
+    plain_width: usize,
 }
 
-impl<'a> Renderer<'a> {
-    pub fn new(options: &'a RenderOptions) -> Self {
-        Self { options }
+impl StyledText {
+    fn new() -> Self {
+        Self {
+            styled: String::new(),
+            plain_width: 0,
+        }
     }
 
-    pub fn render(&self, report: &ResolvedReport) -> String {
-        match self.options.format {
-            OutputFormat::Plain => self.render_plain(report),
+    fn push_styled(&mut self, plain: &str, styled: String) {
+        self.plain_width += plain.width();
+        self.styled.push_str(&styled);
+    }
+
+    fn push_plain(&mut self, text: &str) {
+        self.plain_width += text.width();
+        self.styled.push_str(text);
+    }
+}
+
+/// Renders a [`ResolvedReport`] according to [`OutputFormat`].
+struct Renderer {
+    format: OutputFormat,
+}
+
+impl Renderer {
+    fn new(format: OutputFormat) -> Self {
+        Self { format }
+    }
+
+    fn render(&self, report: &ResolvedReport) -> String {
+        match self.format {
+            OutputFormat::Plain { color } => self.render_plain(report, Palette::new(color)),
             OutputFormat::Markdown => self.render_markdown(report),
         }
     }
 
-    fn render_plain(&self, report: &ResolvedReport) -> String {
-        let palette = Palette::new(self.options.color);
+    fn render_plain(&self, report: &ResolvedReport, palette: Palette) -> String {
         let mut out = String::new();
         let has_preamble = report.title.is_some() || report.summary.is_some();
 
@@ -184,8 +202,9 @@ impl<'a> Renderer<'a> {
 
 struct TreeRow<'a> {
     prefix: String,
-    node: &'a ResolvedCallNode,
+    styled_body: String,
     plain_left_width: usize,
+    item_ref: Option<&'a CallNodeRef>,
 }
 
 /// Renders a [`ResolvedCallNode`] tree using `/call-tree` notation and right-aligned item badges.
@@ -204,7 +223,7 @@ impl CallTreeRenderer {
 
         let max_ref_w = rows
             .iter()
-            .filter(|r| r.node.item_ref.is_some())
+            .filter(|r| r.item_ref.is_some())
             .map(|r| r.plain_left_width)
             .max()
             .unwrap_or(0);
@@ -214,21 +233,21 @@ impl CallTreeRenderer {
         let mut max_rendered_width = 0usize;
         for row in &rows {
             let styled_prefix = self.palette.dim(&row.prefix);
-            let styled_body = self.format_node_styled(row.node);
 
-            if let Some(item_ref) = &row.node.item_ref {
+            if let Some(item_ref) = row.item_ref {
                 let gap = badge_col.saturating_sub(row.plain_left_width).max(2);
                 let badge = format_ref_badge(item_ref);
                 let styled_badge = self.palette.primary(item_ref.severity, &badge);
                 let _ = writeln!(
                     out,
-                    "{styled_prefix}{styled_body}{}{styled_badge}",
+                    "{styled_prefix}{}{}{styled_badge}",
+                    row.styled_body,
                     " ".repeat(gap)
                 );
                 max_rendered_width =
                     max_rendered_width.max(row.plain_left_width + gap + badge.width());
             } else {
-                let _ = writeln!(out, "{styled_prefix}{styled_body}");
+                let _ = writeln!(out, "{styled_prefix}{}", row.styled_body);
                 max_rendered_width = max_rendered_width.max(row.plain_left_width);
             }
         }
@@ -249,13 +268,14 @@ impl CallTreeRenderer {
         } else {
             format!("{indent}{connector}")
         };
-        let plain_body = format_node_plain(node);
-        let plain_left_width = prefix.width() + plain_body.width();
+        let body = self.format_node(node);
+        let plain_left_width = prefix.width() + body.plain_width;
 
         rows.push(TreeRow {
             prefix,
-            node,
+            styled_body: body.styled,
             plain_left_width,
+            item_ref: node.item_ref.as_ref(),
         });
 
         let child_indent = if is_root {
@@ -276,59 +296,61 @@ impl CallTreeRenderer {
         }
     }
 
-    fn format_node_styled(&self, node: &ResolvedCallNode) -> String {
+    fn format_node(&self, node: &ResolvedCallNode) -> StyledText {
+        let mut text = StyledText::new();
         let has_ref = node.item_ref.is_some();
-        let format_name = |name: &str| {
+
+        let push_label = |text: &mut StyledText, label: &str| {
+            let bracketed = format!("[{label}]");
+            text.push_styled(&bracketed, self.palette.secondary(&bracketed));
+        };
+        let push_name = |text: &mut StyledText, name: &str| {
             if has_ref {
-                self.palette.bold(name)
+                text.push_styled(name, self.palette.bold(name));
             } else {
-                name.to_string()
+                text.push_plain(name);
             }
         };
 
-        match node.kind {
-            CallNodeKind::Concurrent => {
-                let tag = self.palette.secondary("[concurrent]");
-                match &node.name {
-                    Some(name) => format!("{tag} {}", format_name(name)),
-                    None => tag,
+        match &node.body {
+            ResolvedCallNodeBody::Concurrent { name } => {
+                text.push_styled("[concurrent]", self.palette.secondary("[concurrent]"));
+                if let Some(name) = name {
+                    text.push_plain(" ");
+                    push_name(&mut text, name);
                 }
             }
-            CallNodeKind::Outcome => {
-                let arrow = self.palette.frame("=>");
-                let name = node.name.as_deref().unwrap_or("");
-                match &node.label {
-                    Some(label) => format!(
-                        "{} {arrow} {}",
-                        self.palette.secondary(&format!("[{label}]")),
-                        format_name(name)
-                    ),
-                    None => format!("{arrow} {}", format_name(name)),
+            ResolvedCallNodeBody::Outcome { label, name } => {
+                if let Some(label) = label {
+                    push_label(&mut text, label);
+                    text.push_plain(" ");
                 }
+                text.push_styled("=>", self.palette.frame("=>"));
+                text.push_plain(" ");
+                push_name(&mut text, name);
             }
-            CallNodeKind::Effect => {
-                let arrow = self.palette.frame("~>");
-                let name = node.name.as_deref().unwrap_or("");
-                match &node.label {
-                    Some(label) => format!(
-                        "{} {arrow} {}",
-                        self.palette.secondary(&format!("[{label}]")),
-                        format_name(name)
-                    ),
-                    None => format!("{arrow} {}", format_name(name)),
+            ResolvedCallNodeBody::Effect { label, name } => {
+                if let Some(label) = label {
+                    push_label(&mut text, label);
+                    text.push_plain(" ");
                 }
+                text.push_styled("~>", self.palette.frame("~>"));
+                text.push_plain(" ");
+                push_name(&mut text, name);
             }
-            CallNodeKind::Step => match (&node.label, &node.name) {
-                (Some(label), Some(name)) => format!(
-                    "{} {}",
-                    self.palette.secondary(&format!("[{label}]")),
-                    format_name(name)
-                ),
-                (Some(label), None) => self.palette.secondary(&format!("[{label}]")),
-                (None, Some(name)) => format_name(name),
-                (None, None) => String::new(),
-            },
+            ResolvedCallNodeBody::Step { label, name } => {
+                if let Some(label) = label {
+                    push_label(&mut text, label);
+                    text.push_plain(" ");
+                }
+                push_name(&mut text, name);
+            }
+            ResolvedCallNodeBody::Branch { label } => {
+                push_label(&mut text, label);
+            }
         }
+
+        text
     }
 }
 
@@ -342,7 +364,7 @@ struct ItemRenderer<'a> {
 
 impl<'a> ItemRenderer<'a> {
     fn new(item: &'a ResolvedItem, palette: Palette) -> Self {
-        let gutter_width = Self::compute_gutter_width(item);
+        let gutter_width = item.max_visible_line.max(1).to_string().len().max(2);
         let pad = " ".repeat(gutter_width);
         Self {
             item,
@@ -350,18 +372,6 @@ impl<'a> ItemRenderer<'a> {
             gutter_width,
             pad,
         }
-    }
-
-    fn compute_gutter_width(item: &ResolvedItem) -> usize {
-        let mut max_line = 1usize;
-        for block in &item.files {
-            let file_len = block.lines.len();
-            for span in &block.spans {
-                let last = (span.end_line + item.context_lines).min(file_len);
-                max_line = max_line.max(last);
-            }
-        }
-        max_line.to_string().len().max(2)
     }
 
     fn render(&self, out: &mut String, include_header: bool) {
@@ -402,33 +412,24 @@ impl<'a> ItemRenderer<'a> {
 
     fn render_file_block(&self, out: &mut String, block: &ResolvedFileBlock, is_first: bool) {
         let connector = if is_first { "╭─" } else { "├─" };
-        let loc = format_file_header_location(block);
         let _ = writeln!(
             out,
             "{}{}[{}]",
             self.pad,
             self.palette.frame(connector),
-            self.palette.bold(&loc)
+            self.palette.bold(&block.header_location)
         );
 
-        let line_ranges =
-            merge_visible_ranges(&block.spans, block.lines.len(), self.item.context_lines);
-        let has_multiline = block.spans.iter().any(|s| s.end_line > s.start_line);
-
-        for (range_idx, (range_start, range_end)) in line_ranges.iter().enumerate() {
-            if range_idx > 0 {
+        for (hunk_idx, hunk) in block.hunks.iter().enumerate() {
+            if hunk_idx > 0 {
                 let _ = writeln!(out, "{}{}", self.pad, self.palette.frame("⋮"));
             }
 
-            for line_no in *range_start..=*range_end {
-                let code = block
-                    .lines
-                    .get(line_no - 1)
-                    .map(String::as_str)
-                    .unwrap_or("");
+            for (offset, code) in hunk.lines.iter().enumerate() {
+                let line_no = hunk.start_line + offset;
                 let line_num_str = format!("{line_no:>width$}", width = self.gutter_width);
-                let ml_marker = if has_multiline {
-                    self.multiline_margin_for_line(line_no, &block.spans)
+                let ml_marker = if block.has_multiline {
+                    self.multiline_margin_for_line(line_no, &hunk.spans)
                 } else {
                     String::new()
                 };
@@ -442,8 +443,8 @@ impl<'a> ItemRenderer<'a> {
                     code
                 );
 
-                self.render_single_line_underlines(out, line_no, &block.spans, has_multiline);
-                self.render_multiline_closings(out, line_no, &block.spans);
+                self.render_single_line_underlines(out, line_no, &hunk.spans, block.has_multiline);
+                self.render_multiline_closings(out, line_no, &hunk.spans);
             }
         }
     }
@@ -457,14 +458,23 @@ impl<'a> ItemRenderer<'a> {
     ) {
         let ml_pad = if has_multiline { "  " } else { "" };
 
-        for span in spans
-            .iter()
-            .filter(|s| s.start_line == line_no && s.end_line == line_no)
-        {
+        for span in spans {
+            let SpanGeometry::Inline {
+                line,
+                display_col,
+                display_width,
+            } = span.geometry
+            else {
+                continue;
+            };
+            if line != line_no {
+                continue;
+            }
+
             let caret_char = if span.primary { '^' } else { '-' };
-            let carets = caret_char.to_string().repeat(span.display_width);
+            let carets = caret_char.to_string().repeat(display_width);
             let styled_carets = self.style_span_text(span.primary, &carets);
-            let col_pad = " ".repeat(span.display_col);
+            let col_pad = " ".repeat(display_col);
 
             match &span.label {
                 Some(label) => {
@@ -496,11 +506,13 @@ impl<'a> ItemRenderer<'a> {
     }
 
     fn render_multiline_closings(&self, out: &mut String, line_no: usize, spans: &[ResolvedSpan]) {
-        for span in spans
-            .iter()
-            .filter(|s| s.end_line == line_no && s.end_line > s.start_line)
-        {
-            if let Some(label) = &span.label {
+        for span in spans {
+            let SpanGeometry::Multiline { end_line, .. } = span.geometry else {
+                continue;
+            };
+            if end_line == line_no
+                && let Some(label) = &span.label
+            {
                 let marker = self.style_span_text(span.primary, &format!("╰── {label}"));
                 let _ = writeln!(out, "{}{} {}", self.pad, self.palette.frame("│"), marker);
             }
@@ -508,23 +520,29 @@ impl<'a> ItemRenderer<'a> {
     }
 
     fn multiline_margin_for_line(&self, line_no: usize, spans: &[ResolvedSpan]) -> String {
-        let active = spans.iter().find(|s| {
-            s.end_line > s.start_line && line_no >= s.start_line && line_no <= s.end_line
+        let active = spans.iter().find_map(|s| match s.geometry {
+            SpanGeometry::Multiline {
+                start_line,
+                end_line,
+            } if line_no >= start_line && line_no <= end_line => {
+                Some((start_line, end_line, s.primary))
+            }
+            _ => None,
         });
 
-        let Some(span) = active else {
+        let Some((start_line, end_line, primary)) = active else {
             return "  ".to_string();
         };
 
-        let ch = if line_no == span.start_line {
+        let ch = if line_no == start_line {
             "╭"
-        } else if line_no == span.end_line {
+        } else if line_no == end_line {
             "╰"
         } else {
             "│"
         };
 
-        format!("{} ", self.style_span_text(span.primary, ch))
+        format!("{} ", self.style_span_text(primary, ch))
     }
 
     fn style_span_text(&self, primary: bool, text: &str) -> String {
@@ -554,37 +572,8 @@ impl<'a> ItemRenderer<'a> {
 }
 
 /// Render a [`ResolvedReport`] into a human-readable string.
-pub fn render_report(report: &ResolvedReport, options: &RenderOptions) -> String {
-    Renderer::new(options).render(report)
-}
-
-fn format_node_plain(node: &ResolvedCallNode) -> String {
-    match node.kind {
-        CallNodeKind::Concurrent => match &node.name {
-            Some(name) => format!("[concurrent] {name}"),
-            None => "[concurrent]".to_string(),
-        },
-        CallNodeKind::Outcome => {
-            let name = node.name.as_deref().unwrap_or("");
-            match &node.label {
-                Some(label) => format!("[{label}] => {name}"),
-                None => format!("=> {name}"),
-            }
-        }
-        CallNodeKind::Effect => {
-            let name = node.name.as_deref().unwrap_or("");
-            match &node.label {
-                Some(label) => format!("[{label}] ~> {name}"),
-                None => format!("~> {name}"),
-            }
-        }
-        CallNodeKind::Step => match (&node.label, &node.name) {
-            (Some(label), Some(name)) => format!("[{label}] {name}"),
-            (Some(label), None) => format!("[{label}]"),
-            (None, Some(name)) => name.clone(),
-            (None, None) => String::new(),
-        },
-    }
+pub fn render_report(report: &ResolvedReport, format: OutputFormat) -> String {
+    Renderer::new(format).render(report)
 }
 
 fn format_ref_badge(item_ref: &CallNodeRef) -> String {
@@ -618,52 +607,4 @@ fn format_call_sites(call_sites: &[CallSite]) -> String {
         (true, false) => format!("entry; called by {}", callers.join(", ")),
         (false, true) => String::new(),
     }
-}
-
-fn format_file_header_location(block: &ResolvedFileBlock) -> String {
-    let anchor = block
-        .spans
-        .iter()
-        .find(|s| s.primary)
-        .or_else(|| block.spans.first());
-    match anchor {
-        Some(span) if span.end_line > span.start_line => {
-            format!("{}:{}-{}", block.file, span.start_line, span.end_line)
-        }
-        Some(span) => format!("{}:{}", block.file, span.start_line),
-        None => block.file.clone(),
-    }
-}
-
-fn merge_visible_ranges(
-    spans: &[ResolvedSpan],
-    max_line: usize,
-    context_lines: usize,
-) -> Vec<(usize, usize)> {
-    if spans.is_empty() || max_line == 0 {
-        return Vec::new();
-    }
-
-    let mut raw: Vec<(usize, usize)> = spans
-        .iter()
-        .map(|s| {
-            let start = s.start_line.saturating_sub(context_lines).max(1);
-            let end = (s.end_line + context_lines).min(max_line);
-            (start, end)
-        })
-        .collect();
-
-    raw.sort_by_key(|&(start, end)| (start, end));
-
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in raw {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1 + 1
-        {
-            last.1 = last.1.max(end);
-            continue;
-        }
-        merged.push((start, end));
-    }
-    merged
 }

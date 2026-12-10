@@ -1,17 +1,14 @@
-pub mod error;
-pub mod model;
-pub mod render;
-pub mod resolve;
+mod error;
+mod model;
+mod render;
+mod resolve;
 
-pub use error::ReviewError;
+pub use error::{ResolveWarning, ReviewError};
 pub use model::{
-    CallNode, CallNodeKind, ResolveWarning, ReviewItem, ReviewReport, Severity, SpanInput,
+    CallNode, CallNodeKind, ReportCounts, ReviewItem, ReviewReport, Severity, SpanInput,
 };
-pub use render::{OutputFormat, RenderOptions, Renderer, render_report};
-pub use resolve::{
-    CallNodeRef, CallSite, ResolveOptions, ResolvedCallNode, ResolvedReport, Resolver,
-    resolve_report,
-};
+pub use render::{OutputFormat, render_report};
+pub use resolve::{ResolveOptions, ResolvedReport, resolve_report};
 
 /// Parse a JSON string into a [`ReviewReport`].
 pub fn parse_report_json(input: &str) -> Result<ReviewReport, ReviewError> {
@@ -22,4 +19,10 @@ pub fn parse_report_json(input: &str) -> Result<ReviewReport, ReviewError> {
 pub fn report_json_schema() -> String {
     let schema = schemars::schema_for!(ReviewReport);
     serde_json::to_string_pretty(&schema).expect("JSON schema serialization is infallible")
+}
+
+/// Generate a runnable pretty-printed JSON example for [`ReviewReport`].
+pub fn report_example_json() -> String {
+    serde_json::to_string_pretty(&ReviewReport::example())
+        .expect("example report serialization is infallible")
 }

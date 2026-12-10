@@ -3,8 +3,8 @@ use indoc::indoc;
 use tempfile::TempDir;
 
 use review_plz::{
-    CallNode, CallNodeKind, OutputFormat, RenderOptions, ResolveOptions, ReviewError, ReviewItem,
-    ReviewReport, Severity, SpanInput, render_report, resolve_report,
+    CallNode, CallNodeKind, OutputFormat, ResolveOptions, ReviewError, ReviewItem, ReviewReport,
+    Severity, SpanInput, render_report, resolve_report,
 };
 
 fn write_fixture(dir: &TempDir, rel: &str, content: &str) {
@@ -75,7 +75,7 @@ fn snapshot_cross_file_plain_diagnostic() {
         &ResolveOptions::builder().root(dir.path()).build(),
     )
     .unwrap();
-    let rendered = render_report(&resolved, &RenderOptions::builder().build());
+    let rendered = render_report(&resolved, OutputFormat::default());
 
     insta::assert_snapshot!(rendered);
 }
@@ -140,7 +140,7 @@ fn snapshot_same_file_gap_folding_and_multiple_spans_on_same_line() {
         &ResolveOptions::builder().root(dir.path()).build(),
     )
     .unwrap();
-    let rendered = render_report(&resolved, &RenderOptions::builder().build());
+    let rendered = render_report(&resolved, OutputFormat::default());
 
     insta::assert_snapshot!(rendered);
 }
@@ -186,7 +186,7 @@ fn snapshot_multiline_span() {
         &ResolveOptions::builder().root(dir.path()).build(),
     )
     .unwrap();
-    let rendered = render_report(&resolved, &RenderOptions::builder().build());
+    let rendered = render_report(&resolved, OutputFormat::default());
 
     insta::assert_snapshot!(rendered);
 }
@@ -236,7 +236,7 @@ fn snapshot_cjk_and_tab_alignment() {
         &ResolveOptions::builder().root(dir.path()).build(),
     )
     .unwrap();
-    let rendered = render_report(&resolved, &RenderOptions::builder().build());
+    let rendered = render_report(&resolved, OutputFormat::default());
 
     insta::assert_snapshot!(rendered);
 }
@@ -278,12 +278,7 @@ fn snapshot_markdown_output() {
         &ResolveOptions::builder().root(dir.path()).build(),
     )
     .unwrap();
-    let rendered = render_report(
-        &resolved,
-        &RenderOptions::builder()
-            .format(OutputFormat::Markdown)
-            .build(),
-    );
+    let rendered = render_report(&resolved, OutputFormat::Markdown);
 
     insta::assert_snapshot!(rendered);
 }
@@ -325,10 +320,13 @@ fn fuzzy_snap_emits_warning_and_resolves_in_non_strict_mode() {
     )
     .unwrap();
 
-    assert_eq!(resolved.warnings.len(), 1);
-    assert_eq!(resolved.warnings[0].requested_line, 1);
-    assert_eq!(resolved.warnings[0].resolved_line, 3);
-    assert_eq!(resolved.items[0].files[0].spans[0].start_line, 3);
+    assert_eq!(resolved.warnings().len(), 1);
+    assert_eq!(resolved.warnings()[0].requested_line, 1);
+    assert_eq!(resolved.warnings()[0].resolved_line, 3);
+
+    let rendered = render_report(&resolved, OutputFormat::default());
+    assert!(rendered.contains("╭─[src/demo.rs:3]"));
+    assert!(rendered.contains("snapped to line 3"));
 }
 
 #[test]
@@ -377,7 +375,7 @@ fn header_anchors_to_primary_span_even_when_secondary_appears_earlier() {
         &ResolveOptions::builder().root(dir.path()).build(),
     )
     .unwrap();
-    let rendered = render_report(&resolved, &RenderOptions::builder().build());
+    let rendered = render_report(&resolved, OutputFormat::default());
 
     assert!(rendered.contains("╭─[src/flow.rs:5]"));
 }
@@ -408,8 +406,8 @@ fn multiline_span_with_target_warns_or_errors_in_strict_mode() {
         &ResolveOptions::builder().root(dir.path()).build(),
     )
     .unwrap();
-    assert_eq!(non_strict.warnings.len(), 1);
-    assert!(non_strict.warnings[0].message.contains("ignores `target`"));
+    assert_eq!(non_strict.warnings().len(), 1);
+    assert!(non_strict.warnings()[0].message.contains("ignores `target`"));
 
     let strict = resolve_report(
         &report,
@@ -421,6 +419,33 @@ fn multiline_span_with_target_warns_or_errors_in_strict_mode() {
     assert!(matches!(
         strict,
         Err(review_plz::ReviewError::ConflictingMultilineSpan { .. })
+    ));
+
+    let col_end_conflict = ReviewReport::builder()
+        .items(vec![
+            ReviewItem::builder()
+                .title("Conflicting multiline col_end")
+                .spans(vec![
+                    SpanInput::builder()
+                        .file("src/demo.rs")
+                        .line(1)
+                        .end_line(3)
+                        .col_end(4)
+                        .build(),
+                ])
+                .build(),
+        ])
+        .build();
+    let strict_col_end = resolve_report(
+        &col_end_conflict,
+        &ResolveOptions::builder()
+            .root(dir.path())
+            .strict(true)
+            .build(),
+    );
+    assert!(matches!(
+        strict_col_end,
+        Err(ReviewError::ConflictingMultilineSpan { .. })
     ));
 }
 
@@ -618,15 +643,10 @@ fn snapshot_call_tree_plain_and_markdown() {
     )
     .unwrap();
 
-    let plain = render_report(&resolved, &RenderOptions::builder().build());
+    let plain = render_report(&resolved, OutputFormat::default());
     insta::assert_snapshot!("call_tree_plain", plain);
 
-    let markdown = render_report(
-        &resolved,
-        &RenderOptions::builder()
-            .format(OutputFormat::Markdown)
-            .build(),
-    );
+    let markdown = render_report(&resolved, OutputFormat::Markdown);
     insta::assert_snapshot!("call_tree_markdown", markdown);
 }
 
@@ -687,7 +707,7 @@ fn call_tree_fan_in_deduplicates_callers_and_handles_unreferenced_parent() {
         &ResolveOptions::builder().root(dir.path()).build(),
     )
     .unwrap();
-    let rendered = render_report(&resolved, &RenderOptions::builder().build());
+    let rendered = render_report(&resolved, OutputFormat::default());
 
     assert!(rendered.contains("note[N1]: checkout  (called by entrypoint)"));
     assert!(rendered.contains("warning[N2]: charge  (called by [N1] checkout, retry_worker)"));
@@ -695,12 +715,17 @@ fn call_tree_fan_in_deduplicates_callers_and_handles_unreferenced_parent() {
 
 #[test]
 fn call_tree_validation_rejects_dangling_ref_duplicate_id_and_empty_node() {
-    let dir = TempDir::new().unwrap();
-    let opts = ResolveOptions::builder().root(dir.path()).build();
+    let opts = ResolveOptions::builder().root("/nonexistent-root").build();
 
     let dangling = ReviewReport::builder()
         .call_tree(CallNode::builder().name("root").item_ref("N99").build())
-        .items(vec![ReviewItem::builder().id("N1").title("item 1").build()])
+        .items(vec![
+            ReviewItem::builder()
+                .id("N1")
+                .title("item 1")
+                .spans(vec![SpanInput::builder().file("missing.rs").line(1).build()])
+                .build(),
+        ])
         .build();
     let err = resolve_report(&dangling, &opts).unwrap_err();
     assert!(matches!(err, ReviewError::UnknownCallTreeRef { .. }));
@@ -708,7 +733,11 @@ fn call_tree_validation_rejects_dangling_ref_duplicate_id_and_empty_node() {
 
     let dup = ReviewReport::builder()
         .items(vec![
-            ReviewItem::builder().id("N1").title("first").build(),
+            ReviewItem::builder()
+                .id("N1")
+                .title("first")
+                .spans(vec![SpanInput::builder().file("missing.rs").line(1).build()])
+                .build(),
             ReviewItem::builder().id("N1").title("second").build(),
         ])
         .build();
@@ -720,12 +749,114 @@ fn call_tree_validation_rejects_dangling_ref_duplicate_id_and_empty_node() {
         .items(vec![])
         .build();
     let err = resolve_report(&empty_step, &opts).unwrap_err();
-    assert!(matches!(err, ReviewError::InvalidCallNode { .. }));
+    assert!(matches!(
+        err,
+        ReviewError::InvalidCallNode {
+            kind: CallNodeKind::Step,
+            ..
+        }
+    ));
 
     let empty_outcome = ReviewReport::builder()
         .call_tree(CallNode::builder().kind(CallNodeKind::Outcome).build())
         .items(vec![])
         .build();
     let err = resolve_report(&empty_outcome, &opts).unwrap_err();
-    assert!(matches!(err, ReviewError::InvalidCallNode { .. }));
+    assert!(matches!(
+        err,
+        ReviewError::InvalidCallNode {
+            kind: CallNodeKind::Outcome,
+            ..
+        }
+    ));
+
+    let labeled_concurrent = ReviewReport::builder()
+        .call_tree(
+            CallNode::builder()
+                .kind(CallNodeKind::Concurrent)
+                .label("parallel")
+                .build(),
+        )
+        .items(vec![])
+        .build();
+    let err = resolve_report(&labeled_concurrent, &opts).unwrap_err();
+    assert!(matches!(
+        err,
+        ReviewError::InvalidCallNode {
+            kind: CallNodeKind::Concurrent,
+            ..
+        }
+    ));
+    assert!(err.hint().unwrap().contains("omit `label`"));
+}
+
+#[test]
+fn target_occurrence_selects_nth_match_and_rejects_zero() {
+    let dir = TempDir::new().unwrap();
+    write_fixture(&dir, "src/ops.rs", "let total = foo(a) + foo(b) + foo(c);\n");
+    let opts = ResolveOptions::builder().root(dir.path()).build();
+
+    let second = ReviewReport::builder()
+        .items(vec![
+            ReviewItem::builder()
+                .title("Second occurrence")
+                .spans(vec![
+                    SpanInput::builder()
+                        .file("src/ops.rs")
+                        .line(1)
+                        .target("foo")
+                        .occurrence(2)
+                        .label("second")
+                        .build(),
+                ])
+                .build(),
+        ])
+        .build();
+    let resolved = resolve_report(&second, &opts).unwrap();
+    let rendered = render_report(&resolved, OutputFormat::default());
+    let expected_indent = "let total = foo(a) + ".len();
+    assert!(rendered.contains(&format!("│ {}^^^ second", " ".repeat(expected_indent))));
+
+    let zero = ReviewReport::builder()
+        .items(vec![
+            ReviewItem::builder()
+                .title("Zero occurrence")
+                .spans(vec![
+                    SpanInput::builder()
+                        .file("src/ops.rs")
+                        .line(1)
+                        .target("foo")
+                        .occurrence(0)
+                        .build(),
+                ])
+                .build(),
+        ])
+        .build();
+    let err = resolve_report(&zero, &opts).unwrap_err();
+    assert!(matches!(err, ReviewError::InvalidOccurrence { .. }));
+    assert!(err.hint().unwrap().contains("1-based"));
+}
+
+#[test]
+fn empty_file_line_out_of_range_emits_clear_hint() {
+    let dir = TempDir::new().unwrap();
+    write_fixture(&dir, "src/empty.rs", "");
+    let report = ReviewReport::builder()
+        .items(vec![
+            ReviewItem::builder()
+                .title("Empty file span")
+                .spans(vec![SpanInput::builder().file("src/empty.rs").line(1).build()])
+                .build(),
+        ])
+        .build();
+
+    let err = resolve_report(&report, &ResolveOptions::builder().root(dir.path()).build())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ReviewError::LineOutOfRange { max_line: 0, .. }
+    ));
+    let hint = err.hint().unwrap();
+    assert!(hint.contains("is empty"));
+    assert!(!hint.contains("1 and 0"));
 }

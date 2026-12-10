@@ -69,6 +69,31 @@ fn render_reads_stdin_and_defaults_to_plain_without_ansi() {
 }
 
 #[test]
+fn check_accepts_maximum_context_lines() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("demo.rs"), "first\nsecond\n").unwrap();
+    let payload = serde_json::json!({
+        "items": [{
+            "title": "Large context",
+            "context_lines": usize::MAX,
+            "spans": [{ "file": "demo.rs", "line": 1 }]
+        }]
+    })
+    .to_string();
+
+    let output = cmd()
+        .args(["check", "--format", "json", "--root", dir.path().to_str().unwrap()])
+        .write_stdin(payload)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(result["ok"], true);
+}
+
+#[test]
 fn strict_mode_fails_with_exit_code_1_and_hint_on_line_drift() {
     let dir = TempDir::new().unwrap();
     fs::write(
@@ -139,6 +164,8 @@ fn check_json_reports_structured_error_and_hint() {
 
     let parsed: serde_json::Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["items"], 1);
+    assert_eq!(parsed["spans"], 1);
     assert!(parsed["error"]["message"].as_str().unwrap().contains("does_not_exist.rs"));
     assert!(parsed["error"]["hint"].as_str().unwrap().contains("--root"));
 }

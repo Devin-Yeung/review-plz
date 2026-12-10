@@ -198,17 +198,24 @@ pub struct SpanInput {
     pub primary: bool,
 }
 
-/// Non-fatal warning emitted during span resolution (e.g., auto-snapped line drift).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ResolveWarning {
-    pub file: String,
-    pub requested_line: usize,
-    pub resolved_line: usize,
-    pub message: String,
-    pub hint: String,
+/// Structural item/span/call-tree counts derived from a parsed [`ReviewReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReportCounts {
+    pub items: usize,
+    pub spans: usize,
+    pub call_tree_nodes: Option<usize>,
 }
 
 impl ReviewReport {
+    /// Count items, total spans, and optional call-tree nodes in this report.
+    pub fn counts(&self) -> ReportCounts {
+        ReportCounts {
+            items: self.items.len(),
+            spans: self.items.iter().map(|i| i.spans.len()).sum(),
+            call_tree_nodes: self.call_tree.as_ref().map(CallNode::node_count),
+        }
+    }
+
     /// Returns a minimal, self-documenting example report for `review-plz schema --example`.
     pub fn example() -> Self {
         Self::builder()
